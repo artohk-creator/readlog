@@ -104,9 +104,12 @@ main{padding:16px}
     <h3>백업</h3>
     <p>기록은 이 아이폰 안에만 저장돼요. 가끔 백업 파일을 내보내 '파일' 앱이나 iCloud에 보관해 두세요.</p>
     <div class="row"><button class="btn" id="exp">백업 내보내기</button><label class="btn ghost" for="imp">백업 가져오기</label><input type="file" id="imp" class="vh" accept=".json,application/json"></div>
-    <h3>카카오 책 검색 키 (선택)</h3>
-    <p>국내 책 정보가 잘 안 나오면 카카오 개발자 사이트에서 무료로 받은 REST API 키를 넣어 주세요. 이 기기에만 저장돼요.</p>
+    <h3>카카오 책 검색 키 (추천)</h3>
+    <p>국내 책과 영어 책을 가장 잘 찾아요. 카카오 개발자 사이트에서 무료로 받은 REST API 키를 넣어 주세요. 이 기기에만 저장돼요.</p>
     <div class="row"><input class="i" id="kakaoKey" placeholder="REST API 키" autocomplete="off"><button class="btn" id="saveKey">저장</button></div>
+    <h3>Google Books 키 (선택)</h3>
+    <p>키 없이 쓰면 Google 쪽 무료 사용량이 자주 바닥나요. Google Cloud에서 Books API 키를 받아 넣으면 안정적으로 찾아요.</p>
+    <div class="row"><input class="i" id="googleKey" placeholder="API 키" autocomplete="off"><button class="btn" id="saveGKey">저장</button></div>
     <p id="count"></p>
   </section>
 </main>
@@ -207,7 +210,7 @@ const pad = n => String(n).padStart(2, '0');
 const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
 const parseYmd = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
 const WD = ['일','월','화','수','목','금','토'];
-const LS = 'readlog.v1', KEY = 'readlog.kakao';
+const LS = 'readlog.v1', KEY = 'readlog.kakao', GKEY = 'readlog.google';
 const num = v => Number(v) || 0;
 const safeUrl = u => /^https:\/\//.test(u || '') ? u : (/^http:\/\//.test(u || '') ? u.replace(/^http:/, 'https:') : '');
 
@@ -459,27 +462,37 @@ $('#find').onclick = () => {
 };
 
 /* ---------- book lookup ---------- */
-async function getJson(url, opts) {
-  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
-  try { const r = await fetch(url, { ...opts, signal: ctl.signal }); if (!r.ok) return null; return await r.json(); }
-  catch (e) { return null; } finally { clearTimeout(t); }
+const why = {};
+const getKey = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+async function getJson(name, url, opts) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const r = await fetch(url, { ...opts, signal: ctl.signal });
+    if (!r.ok) { why[name] = r.status === 429 || r.status === 403 ? '사용량 초과' : (r.status === 401 ? '키 오류' : '오류 ' + r.status); return null; }
+    return await r.json();
+  } catch (e) { why[name] = e && e.name === 'AbortError' ? '응답 없음' : '연결 실패'; return null; }
+  finally { clearTimeout(t); }
 }
 async function fromKakao(isbn) {
-  let key = ''; try { key = localStorage.getItem(KEY) || ''; } catch (e) {}
-  if (!key) return null;
-  const j = await getJson('https://dapi.kakao.com/v3/search/book?target=isbn&query=' + isbn, { headers: { Authorization: 'KakaoAK ' + key } });
+  const key = getKey(KEY);
+  if (!key) { why['카카오'] = '키 없음'; return null; }
+  const j = await getJson('카카오', 'https://dapi.kakao.com/v3/search/book?target=isbn&query=' + isbn, { headers: { Authorization: 'KakaoAK ' + key } });
   const d = j && j.documents && j.documents[0];
+  if (j && !d) why['카카오'] = '결과 없음';
   return d ? { title: d.title, author: (d.authors || []).join(', '), publisher: d.publisher, cover: d.thumbnail } : null;
 }
 async function fromGoogle(isbn) {
-  const j = await getJson('https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn);
+  const key = getKey(GKEY);
+  const j = await getJson('Google', 'https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn + (key ? '&key=' + encodeURIComponent(key) : ''));
   const v = j && j.items && j.items[0] && j.items[0].volumeInfo;
+  if (j && !v) why['Google'] = '결과 없음';
   return v ? { title: [v.title, v.subtitle].filter(Boolean).join(': '), author: (v.authors || []).join(', '), publisher: v.publisher || '', cover: v.imageLinks && (v.imageLinks.thumbnail || v.imageLinks.smallThumbnail) } : null;
 }
 async function fromOpenLib(isbn) {
-  const j = await getJson('https://openlibrary.org/api/books?format=json&jscmd=data&bibkeys=ISBN:' + isbn);
-  const v = j && j['ISBN:' + isbn];
-  return v ? { title: v.title, author: (v.authors || []).map(a => a.name).join(', '), publisher: (v.publishers || []).map(p => p.name).join(', '), cover: v.cover && v.cover.medium } : null;
+  const j = await getJson('Open Library', 'https://openlibrary.org/search.json?fields=title,subtitle,author_name,publisher,cover_i&limit=1&isbn=' + isbn);
+  const v = j && j.docs && j.docs[0];
+  if (j && !v) why['Open Library'] = '결과 없음';
+  return v ? { title: [v.title, v.subtitle].filter(Boolean).join(': '), author: (v.author_name || []).slice(0, 3).join(', '), publisher: (v.publisher || [])[0] || '', cover: v.cover_i ? 'https://covers.openlibrary.org/b/id/' + v.cover_i + '-M.jpg' : '' } : null;
 }
 async function lookup(isbn) {
   setIsbn(isbn);
@@ -493,15 +506,17 @@ async function lookup(isbn) {
   }
   $('#fTitle').value = ''; $('#fAuthor').value = ''; $('#fPub').value = ''; setCover('');
   status('책 정보를 찾고 있어요', true);
-  let b = null;
-  for (const f of [fromKakao, fromGoogle, fromOpenLib]) { b = await f(isbn); if (b && b.title) break; }
+  for (const k in why) delete why[k];
+  const res = await Promise.all([fromKakao, fromGoogle, fromOpenLib].map(f => f(isbn).catch(() => null)));
+  const b = res.find(x => x && x.title);
   if ($('#form').dataset.isbn !== isbn) return;
   if (b && b.title) {
     $('#fTitle').value = b.title; $('#fAuthor').value = b.author || ''; $('#fPub').value = b.publisher || ''; setCover(b.cover);
     status('책을 찾았어요. 오늘 읽은 만큼 적어 주세요.');
     $('#fPages').focus({ preventScroll: true });
   } else {
-    status('책 정보를 찾지 못했어요. 제목을 직접 입력해 주세요. 국내 책이 자주 안 나오면 설정에서 카카오 키를 넣어 보세요.');
+    const detail = Object.entries(why).map(([k, v]) => k + ': ' + v).join(' / ');
+    status('책 정보를 찾지 못했어요. 제목을 직접 입력해 주세요. 설정에서 카카오 키를 넣으면 대부분 찾아져요. (' + detail + ')');
   }
 }
 
@@ -528,8 +543,10 @@ $('#form').addEventListener('submit', ev => {
 });
 
 /* ---------- settings ---------- */
-try { $('#kakaoKey').value = localStorage.getItem(KEY) || ''; } catch (e) {}
+$('#kakaoKey').value = getKey(KEY);
+$('#googleKey').value = getKey(GKEY);
 $('#saveKey').onclick = () => { try { localStorage.setItem(KEY, $('#kakaoKey').value.trim()); toast('키를 저장했어요'); } catch (e) {} };
+$('#saveGKey').onclick = () => { try { localStorage.setItem(GKEY, $('#googleKey').value.trim()); toast('키를 저장했어요'); } catch (e) {} };
 $('#exp').onclick = async () => {
   const name = `독서기록-${ymd(new Date())}.json`;
   const blob = new Blob([JSON.stringify({ app: 'readlog', v: 1, entries }, null, 1)], { type: 'application/json' });
